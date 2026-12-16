@@ -1396,6 +1396,7 @@ export async function fetchHookRequestAndRespond(
 
     let response: FetchResponse;
     try {
+      backend.assertEgressActive();
       response = await fetcher(currentUrl.toString(), {
         method: currentRequest.method,
         headers: fetchHeaders,

@@ -113,6 +113,10 @@ export type QemuHttpInternalsLike = {
     acquire(): Promise<() => void>;
   };
   sharedDispatchers: Map<string, SharedDispatcherEntry>;
+  /** Graceful retirements still awaiting authoritative closure */
+  retiredDispatchers: Map<Agent, Promise<void>>;
+  /** Physical destruction promises retained on failure */
+  destroyingDispatchers: Map<Agent, Promise<void>>;
   qemuRxPausedForHttpStreaming: boolean;
 };
 
@@ -170,6 +174,8 @@ export type QemuNetworkBackend<
   maxTcpPendingWriteBytes: number;
   http: QemuHttpInternalsLike;
   ssh: TSsh;
+  /** Terminal egress lifecycle guard */
+  assertEgressActive(): void;
   emitDebug(message: string): void;
   emit(event: string | symbol, ...args: any[]): boolean;
   flush(): void;

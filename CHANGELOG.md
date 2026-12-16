@@ -4,6 +4,8 @@ All notable changes to Gondolin are documented here.
 
 ## Unreleased
 
+- Abort and await QEMU outbound connection-pool shutdown, retain pending retirements, reject late fetches, and continue sandbox teardown after drain failure.
+
 - Add `images/pi-node-base.json` and `scripts/prepare-pi-bundle.mjs`: an Alpine
   guest image config that bakes a Node agent runtime, bin links, a system git
   config, a HOME skeleton, and per-repo `node_modules` trees for zero-install

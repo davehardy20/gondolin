@@ -603,40 +603,48 @@ export class SandboxServerOps {
   }
 
   async closeInternal() {
-    this.controller.cancelIdlePause?.();
-    this.failInflight("server_shutdown", "server is shutting down");
-    this.closeAllClients();
-
-    // Stop accepting new virtio connections immediately and prevent reconnect
-    // timers from keeping the event loop alive while we wait for QEMU to exit.
-    await Promise.all([
-      this.bridge.disconnect(),
-      this.fsBridge.disconnect(),
-      this.sshBridge.disconnect(),
-      this.ingressBridge.disconnect(),
-      this.rpcChannel?.close(),
-    ]);
-
-    // Tear down host-side network + streams promptly. QEMU may still be running
-    // for a short grace period while SandboxController.close() tries SIGTERM.
-    await this.network?.close();
-
-    for (const stream of this.tcpStreams.values()) {
-      stream.destroy();
-    }
+    let firstFailure: unknown;
+    let failed = false;
+    const attempt = async (operation: () => unknown): Promise<void> => {
+      try {
+        await operation();
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          firstFailure = error;
+        }
+      }
+    };
+    await attempt(() => {
+      this.controller.cancelIdlePause?.();
+      this.failInflight("server_shutdown", "server is shutting down");
+      this.closeAllClients();
+    });
+    // Stop every bridge even if a sibling disconnect fails.
+    await Promise.all(
+      [
+        () => this.bridge.disconnect(),
+        () => this.fsBridge.disconnect(),
+        () => this.sshBridge.disconnect(),
+        () => this.ingressBridge.disconnect(),
+        () => this.rpcChannel?.close(),
+      ].map((operation) => attempt(operation)),
+    );
+    // A failed egress drain is uncertainty, never permission to skip QEMU or
+    // filesystem teardown. Preserve successful ordering and the first error.
+    await attempt(() => this.network?.close());
+    for (const stream of this.tcpStreams.values())
+      await attempt(() => stream.destroy());
     this.tcpStreams.clear();
     this.tcpOpenWaiters.clear();
-
-    for (const stream of this.ingressTcpStreams.values()) {
-      stream.destroy();
-    }
+    for (const stream of this.ingressTcpStreams.values())
+      await attempt(() => stream.destroy());
     this.ingressTcpStreams.clear();
     this.ingressTcpOpenWaiters.clear();
-
-    await this.controller.close();
-    await this.fsService?.close();
-
+    await attempt(() => this.controller.close());
+    await attempt(() => this.fsService?.close());
     this.started = false;
+    if (failed) throw firstFailure;
   }
 
   attachClient(client: SandboxClient) {

@@ -141,6 +141,24 @@ risk and should only be used when required.
 > but if your root mount hides distro CA files then public TLS verification can
 > still fail (e.g. `curl: (60)`).
 
+## Outbound shutdown
+
+With the built-in checked fetch, `await vm.close()` aborts and waits for outbound
+connection pools, including evicted pools whose graceful close is still pending.
+Once explicit network close begins, new dispatchers and fetches are rejected.
+Pending retirements are bounded without dropping ownership of live connections.
+
+If destruction fails, close rejects after attempting network-listener and
+sandbox-controller/filesystem cleanup. Custom fetch callbacks remain the
+embedder's responsibility. Normal pool eviction remains graceful.
+
+Focused host regressions use fake dispatchers and controlled local HTTP fixtures:
+
+```sh
+cd host
+node --test test/qemu-net.test.ts test/sandbox-server-queueing.test.ts
+```
+
 ## Outbound SSH host allowlist
 
 SSH egress can be enabled with an explicit host allowlist:

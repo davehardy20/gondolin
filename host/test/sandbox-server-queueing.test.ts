@@ -734,3 +734,46 @@ for (const change of ["lifecycle", "boot", "stopped"] as const) {
     }
   });
 }
+
+test("sandbox server: egress drain failure still attempts physical teardown", async () => {
+  const server = new SandboxServer(makeResolvedOptions({ netEnabled: true }));
+  const internal = server as any;
+  const failure = new Error("injected egress drain failure");
+  const calls: string[] = [];
+  internal.started = true;
+  internal.network = {
+    close: async () => {
+      calls.push("network");
+      throw failure;
+    },
+  };
+  internal.tcpStreams.set("test", {
+    destroy() {
+      calls.push("tcp");
+    },
+  });
+  internal.ingressTcpStreams.set("test", {
+    destroy() {
+      calls.push("ingress-tcp");
+    },
+  });
+  internal.controller.close = async () => {
+    calls.push("controller");
+  };
+  internal.fsService = {
+    close: async () => {
+      calls.push("fs");
+    },
+  };
+  await assert.rejects(server.close(), (error) => error === failure);
+  assert.deepEqual(calls, [
+    "network",
+    "tcp",
+    "ingress-tcp",
+    "controller",
+    "fs",
+  ]);
+  assert.equal(internal.started, false);
+  assert.equal(internal.tcpStreams.size, 0);
+  assert.equal(internal.ingressTcpStreams.size, 0);
+});

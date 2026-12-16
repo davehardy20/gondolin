@@ -9,7 +9,11 @@ import net from "node:net";
 import type dns from "node:dns";
 import http from "node:http";
 
-import { Request as UndiciRequest, Response as UndiciResponse } from "undici";
+import {
+  Request as UndiciRequest,
+  Response as UndiciResponse,
+  type Agent,
+} from "undici";
 
 import { QemuNetworkBackend } from "../src/qemu/net.ts";
 import {
@@ -21,6 +25,7 @@ import {
   HttpReceiveBuffer,
   HttpRequestBlockedError,
   closeSharedDispatchers,
+  evictSharedDispatcher,
   createLookupGuard,
   getCheckedDispatcher,
   stripHopByHopHeaders,
@@ -4923,4 +4928,473 @@ test("qemu-net: http bridge limits concurrent upstream fetches", async () => {
   }
   releaseBlockedFetches();
   await Promise.all(runs);
+});
+
+function deferredEgressDrain() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+test("qemu-net: shutdown aborts and joins active dispatchers once", async () => {
+  const backend = makeBackend();
+  const drain = deferredEgressDrain();
+  let destroyed = 0,
+    graceful = 0,
+    settled = false;
+  const agent = {
+    close() {
+      graceful++;
+      return Promise.resolve();
+    },
+    destroy(reason: Error) {
+      assert.ok(reason instanceof Error);
+      destroyed++;
+      return drain.promise;
+    },
+  } as unknown as Agent;
+  backend.http.sharedDispatchers.set("https://example.com:443", {
+    dispatcher: agent,
+    lastUsedAt: Date.now(),
+  });
+  const closing = backend.close();
+  void closing.then(
+    () => {
+      settled = true;
+    },
+    () => {
+      settled = true;
+    },
+  );
+  try {
+    await Promise.resolve();
+    assert.equal(destroyed, 1);
+    assert.equal(graceful, 0);
+    assert.equal(backend.http.sharedDispatchers.size, 0);
+    assert.equal(settled, false);
+    assert.equal(backend.close(), closing);
+    drain.resolve();
+    await closing;
+    assert.equal(destroyed, 1);
+  } finally {
+    drain.resolve();
+    await closing.catch(() => {});
+    await backend.close().catch(() => {});
+  }
+});
+
+test("qemu-net: shutdown joins all destruction and closes listener after a failure", async () => {
+  const backend = makeBackend();
+  const drain = deferredEgressDrain();
+  const failure = new Error("injected dispatcher destroy failure");
+  const attempts: number[] = [];
+  let listenerClosed = 0,
+    settled = false;
+  (backend as any).server = {
+    close(done: () => void) {
+      listenerClosed++;
+      done();
+    },
+  };
+  for (const id of [1, 2])
+    backend.http.sharedDispatchers.set(`https://example${id}.com:443`, {
+      dispatcher: {
+        close() {
+          return Promise.resolve();
+        },
+        destroy() {
+          attempts.push(id);
+          return id === 1 ? Promise.reject(failure) : drain.promise;
+        },
+      } as unknown as Agent,
+      lastUsedAt: Date.now(),
+    });
+  const closing = backend.close();
+  void closing.then(
+    () => {
+      settled = true;
+    },
+    () => {
+      settled = true;
+    },
+  );
+  try {
+    await Promise.resolve();
+    assert.deepEqual(attempts, [1, 2]);
+    assert.equal(settled, false);
+    assert.equal(backend.http.sharedDispatchers.size, 0);
+    drain.resolve();
+    await assert.rejects(closing, (error) => error === failure);
+    assert.equal(backend.http.destroyingDispatchers.size, 1);
+    assert.equal(listenerClosed, 1);
+    assert.equal((backend as any).server, null);
+  } finally {
+    drain.resolve();
+    await closing.catch(() => {});
+    await backend.close().catch(() => {});
+  }
+});
+
+test("qemu-net: shutdown denies creation of a new upstream dispatcher", async () => {
+  const backend = makeBackend();
+  await backend.close();
+  try {
+    assert.throws(
+      () =>
+        getCheckedDispatcher(backend, {
+          hostname: "example.com",
+          port: 443,
+          protocol: "https",
+        }),
+      isGuestClosedError,
+    );
+    assert.equal(backend.http.sharedDispatchers.size, 0);
+  } finally {
+    closeSharedDispatchers(backend);
+  }
+});
+
+test("qemu-net: shutdown denies custom fetch after late policy settlement", async () => {
+  const entered = deferredEgressDrain();
+  const policy = deferredEgressDrain();
+  let fetches = 0;
+  const backend = makeBackend({
+    httpHooks: {
+      isRequestAllowed: async () => {
+        entered.resolve();
+        await policy.promise;
+        return true;
+      },
+    },
+    fetch: async () => {
+      fetches++;
+      throw new Error("unexpected offline fetch");
+    },
+  });
+  const request = fetchHookAndRespond(
+    backend,
+    {
+      method: "GET",
+      target: "/",
+      version: "HTTP/1.1",
+      headers: { host: "example.com" },
+      body: Buffer.alloc(0),
+    },
+    "https",
+    () => {},
+  );
+  try {
+    await entered.promise;
+    await backend.close();
+    policy.resolve();
+    await request.catch(() => {});
+    assert.equal(fetches, 0);
+    assert.equal(backend.http.sharedDispatchers.size, 0);
+  } finally {
+    policy.resolve();
+    await request.catch(() => {});
+    await backend.close().catch(() => {});
+  }
+});
+
+test("qemu-net: shutdown also owns an evicted dispatcher until physical destruction", async () => {
+  const backend = makeBackend();
+  const graceful = deferredEgressDrain();
+  const destroyed = deferredEgressDrain();
+  let destroys = 0;
+  const agent = {
+    close() {
+      return graceful.promise;
+    },
+    destroy() {
+      destroys++;
+      return destroyed.promise;
+    },
+  } as unknown as Agent;
+  backend.http.sharedDispatchers.set("https://example.com:443", {
+    dispatcher: agent,
+    lastUsedAt: Date.now(),
+  });
+  evictSharedDispatcher(backend, "https://example.com:443");
+  let closing: Promise<void> | undefined;
+  try {
+    assert.equal(backend.http.sharedDispatchers.size, 0);
+    assert.equal(backend.http.retiredDispatchers.size, 1);
+    closing = backend.close();
+    let settled = false;
+    void closing.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    await Promise.resolve();
+    assert.equal(destroys, 1);
+    assert.equal(settled, false);
+    destroyed.resolve();
+    await closing;
+    assert.equal(backend.http.retiredDispatchers.size, 0);
+  } finally {
+    graceful.resolve();
+    destroyed.resolve();
+    await closing?.catch(() => {});
+    await backend.close().catch(() => {});
+  }
+});
+
+test("qemu-net: successful graceful retirement releases ownership", async () => {
+  const backend = makeBackend();
+  const graceful = deferredEgressDrain();
+  let destroys = 0;
+  const agent = {
+    close() {
+      return graceful.promise;
+    },
+    destroy() {
+      destroys++;
+      return Promise.resolve();
+    },
+  } as unknown as Agent;
+  backend.http.sharedDispatchers.set("origin", {
+    dispatcher: agent,
+    lastUsedAt: Date.now(),
+  });
+  evictSharedDispatcher(backend, "origin");
+  try {
+    assert.equal(backend.http.retiredDispatchers.size, 1);
+    graceful.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(backend.http.retiredDispatchers.size, 0);
+    await backend.close();
+    assert.equal(destroys, 0);
+  } finally {
+    graceful.resolve();
+    await backend.close().catch(() => {});
+  }
+});
+
+test("qemu-net: failed graceful retirement stays owned until successful destruction", async () => {
+  const backend = makeBackend();
+  const failure = new Error("injected graceful failure");
+  let destroys = 0;
+  const agent = {
+    close() {
+      return Promise.reject(failure);
+    },
+    destroy() {
+      destroys++;
+      return Promise.resolve();
+    },
+  } as unknown as Agent;
+  backend.http.sharedDispatchers.set("origin", {
+    dispatcher: agent,
+    lastUsedAt: Date.now(),
+  });
+  evictSharedDispatcher(backend, "origin");
+  try {
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(backend.http.retiredDispatchers.size, 1);
+    await backend.close();
+    assert.equal(destroys, 1);
+    assert.equal(backend.http.retiredDispatchers.size, 0);
+  } finally {
+    await backend.close().catch(() => {});
+  }
+});
+
+test("qemu-net: pending retirements cap new allocation without forgetting ownership", async () => {
+  const backend = makeBackend();
+  const held = deferredEgressDrain();
+  let destroys = 0;
+  try {
+    for (let i = 0; i < 512; i++) {
+      const agent = {
+        close() {
+          return held.promise;
+        },
+        destroy() {
+          destroys++;
+          return Promise.resolve();
+        },
+      } as unknown as Agent;
+      backend.http.sharedDispatchers.set(`origin-${i}`, {
+        dispatcher: agent,
+        lastUsedAt: Date.now(),
+      });
+      evictSharedDispatcher(backend, `origin-${i}`);
+    }
+    assert.equal(backend.http.retiredDispatchers.size, 512);
+    assert.throws(
+      () =>
+        getCheckedDispatcher(backend, {
+          hostname: "example.com",
+          port: 443,
+          protocol: "https",
+        }),
+      HttpRequestBlockedError,
+    );
+    assert.equal(backend.http.sharedDispatchers.size, 0);
+    assert.equal(backend.http.retiredDispatchers.size, 512);
+    await backend.close();
+    assert.equal(destroys, 512);
+  } finally {
+    held.resolve();
+    await backend.close().catch(() => {});
+  }
+});
+
+test("qemu-net: shutdown joins earlier socket-detach destruction exactly once", async () => {
+  const backend = makeBackend();
+  const drain = deferredEgressDrain();
+  let destroys = 0;
+  const agent = {
+    close() {
+      return Promise.resolve();
+    },
+    destroy() {
+      destroys++;
+      return drain.promise;
+    },
+  } as unknown as Agent;
+  backend.http.sharedDispatchers.set("origin", {
+    dispatcher: agent,
+    lastUsedAt: Date.now(),
+  });
+  (backend as any).detachSocket();
+  const closing = backend.close();
+  let settled = false;
+  void closing.then(
+    () => {
+      settled = true;
+    },
+    () => {
+      settled = true;
+    },
+  );
+  try {
+    await Promise.resolve();
+    assert.equal(destroys, 1);
+    assert.equal(settled, false);
+    drain.resolve();
+    await closing;
+    assert.equal(destroys, 1);
+  } finally {
+    drain.resolve();
+    await closing.catch(() => {});
+    await backend.close().catch(() => {});
+  }
+});
+
+test("qemu-net: shutdown physically closes a held builtin-fetch connection", async () => {
+  const entered = deferredEgressDrain();
+  const peerClosed = deferredEgressDrain();
+  const sockets = new Set<net.Socket>();
+  let fallback = false;
+  let releaseResponse: (() => void) | undefined;
+  const upstream = http.createServer((_request, response) => {
+    releaseResponse = () => response.end("late fixture response");
+    entered.resolve();
+  });
+  upstream.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => {
+      sockets.delete(socket);
+      if (sockets.size === 0) peerClosed.resolve();
+    });
+  });
+  await new Promise<void>((resolve) =>
+    upstream.listen(0, "127.0.0.1", resolve),
+  );
+  const address = upstream.address();
+  assert.ok(address && typeof address === "object");
+  const backend = makeBackend({ httpHooks: { isIpAllowed: () => true } });
+  const request = fetchHookAndRespond(
+    backend,
+    {
+      method: "GET",
+      target: "/",
+      version: "HTTP/1.1",
+      headers: { host: `127.0.0.1:${address.port}` },
+      body: Buffer.alloc(0),
+    },
+    "http",
+    () => {},
+  );
+  void request.catch(() => {});
+  const timeout = setTimeout(() => {
+    fallback = true;
+    releaseResponse?.();
+    for (const socket of sockets) socket.end();
+  }, 1500);
+  try {
+    await Promise.race([
+      entered.promise,
+      request.then(() => {
+        throw new Error("request completed before local upstream admission");
+      }),
+    ]);
+    await backend.close();
+    await request.catch(() => {});
+    await peerClosed.promise;
+    assert.equal(
+      fallback,
+      false,
+      "shutdown must abort rather than wait for the held upstream",
+    );
+    assert.equal(sockets.size, 0);
+    assert.equal(backend.http.sharedDispatchers.size, 0);
+    assert.equal(backend.http.destroyingDispatchers.size, 0);
+  } finally {
+    clearTimeout(timeout);
+    for (const socket of sockets) socket.destroy();
+    await request.catch(() => {});
+    await backend.close().catch(() => {});
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+});
+
+test("qemu-net: failed detached destruction stays owned and poisons future egress", async () => {
+  const backend = makeBackend();
+  const failure = new Error("injected detached destroy failure");
+  let destroys = 0;
+  const agent = {
+    close() {
+      return Promise.resolve();
+    },
+    destroy() {
+      destroys++;
+      return Promise.reject(failure);
+    },
+  } as unknown as Agent;
+  backend.http.sharedDispatchers.set("origin", {
+    dispatcher: agent,
+    lastUsedAt: Date.now(),
+  });
+  (backend as any).detachSocket();
+  await assert.rejects(
+    (backend as any).drainDispatchers(),
+    (error) => error === failure,
+  );
+  try {
+    assert.equal(backend.http.destroyingDispatchers.has(agent), true);
+    assert.throws(
+      () =>
+        getCheckedDispatcher(backend, {
+          hostname: "example.com",
+          port: 443,
+          protocol: "https",
+        }),
+      isGuestClosedError,
+    );
+    await assert.rejects(backend.close(), (error) => error === failure);
+    assert.equal(destroys, 1);
+  } finally {
+    await backend.close().catch(() => {});
+  }
 });
