@@ -35,7 +35,7 @@ export interface BakedRepo {
 }
 
 export interface ImageProvenance {
-  schemaVersion: 1;
+  schemaVersion: 2;
   target: PreparePiBundleTarget;
   /** Bundle preparation timestamp in ISO 8601 UTC */
   preparedAt: string;
@@ -44,8 +44,12 @@ export interface ImageProvenance {
   piBundle: {
     /** Runtime dependency name from the staged package manifest */
     package: string;
-    /** Runtime dependency version specifier from the staged package manifest */
+    /** Exact runtime version verified across the installed SDK family */
     version: string;
+    /** SHA-256 of the captured Pi-bundle manifest snapshot, lowercase hex */
+    manifestSha256: string;
+    /** Actual installed four-family SDK package versions */
+    sdkFamily: Readonly<Record<string, string>>;
     /** SHA-256 of the installed runtime lockfile snapshot, lowercase hex */
     lockfileSha256: string;
     /** Command names linked into the guest PATH */
