@@ -46,7 +46,7 @@ import {
   type TcpMappedTarget,
   type TcpOptions,
 } from "./tcp.ts";
-import { closeSharedDispatchers, HttpReceiveBuffer } from "../http/utils.ts";
+import { destroySharedDispatchers, HttpReceiveBuffer } from "../http/utils.ts";
 
 import {
   handlePlainHttpData,
@@ -261,6 +261,10 @@ export type QemuHttpInternals = {
   httpConcurrency: AsyncSemaphore;
   /** shared undici dispatchers keyed by origin */
   sharedDispatchers: Map<string, { dispatcher: Agent; lastUsedAt: number }>;
+  /** Graceful retirements still awaiting authoritative closure */
+  retiredDispatchers: Map<Agent, Promise<void>>;
+  /** Physical destruction promises retained on failure */
+  destroyingDispatchers: Map<Agent, Promise<void>>;
   /** whether qemu rx is paused due to streaming request backpressure */
   qemuRxPausedForHttpStreaming: boolean;
 };
@@ -373,6 +377,8 @@ export class QemuNetworkBackend extends EventEmitter {
   readonly options: QemuNetworkOptions;
 
   private server: net.Server | null = null;
+  private egressRevoked = false;
+  private closePromise: Promise<void> | null = null;
 
   /** @internal */
   socket: net.Socket | null = null;
@@ -475,6 +481,8 @@ export class QemuNetworkBackend extends EventEmitter {
         DEFAULT_WEBSOCKET_UPSTREAM_HEADER_TIMEOUT_MS,
       httpConcurrency: new AsyncSemaphore(DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS),
       sharedDispatchers: new Map(),
+      retiredDispatchers: new Map(),
+      destroyingDispatchers: new Map(),
       qemuRxPausedForHttpStreaming: false,
     };
 
@@ -537,7 +545,23 @@ export class QemuNetworkBackend extends EventEmitter {
     this.emit("guest-activity-change", active);
   }
 
+  /** @internal */
+  assertEgressActive(): void {
+    if (this.egressRevoked) throw GUEST_CLOSED_ERR;
+  }
+
+  private drainDispatchers(): Promise<void> {
+    const pending = destroySharedDispatchers(this, GUEST_CLOSED_ERR);
+    // The HTTP state retains each actual destroy promise (and failed Agent).
+    // A later explicit close joins those same promises without destroying twice.
+    void pending.catch(() => {
+      this.egressRevoked = true;
+    });
+    return pending;
+  }
+
   start() {
+    this.assertEgressActive();
     if (this.server) return;
 
     if (!fs.existsSync(path.dirname(this.options.socketPath))) {
@@ -550,33 +574,71 @@ export class QemuNetworkBackend extends EventEmitter {
     this.server.listen(this.options.socketPath);
   }
 
-  async close(): Promise<void> {
-    this.detachSocket();
-    closeSharedDispatchers(this);
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
+    this.egressRevoked = true;
+    // Cache before teardown can synchronously re-enter close.
+    this.closePromise = Promise.resolve().then(() => this.closeInternal());
+    return this.closePromise;
+  }
 
+  private async closeInternal(): Promise<void> {
+    let firstFailure: unknown;
+    let failed = false;
+    try {
+      this.detachSocket();
+    } catch (error) {
+      failed = true;
+      firstFailure = error;
+    }
+    const draining = this.drainDispatchers();
     if (this.eventLoopDelay) {
       try {
         this.eventLoopDelay.disable();
       } catch {
-        // ignore
+        /* diagnostic only */
       }
       this.eventLoopDelay = null;
     }
-
-    if (this.server) {
-      const server = this.server;
-      this.server = null;
-      await new Promise<void>((resolve) => {
-        try {
-          server.close(() => resolve());
-        } catch {
-          resolve();
-        }
-      });
+    const server = this.server;
+    this.server = null;
+    const listenerClosed = server
+      ? new Promise<void>((resolve, reject) => {
+          try {
+            server.close((error?: Error) => {
+              if (
+                error &&
+                (error as NodeJS.ErrnoException).code !==
+                  "ERR_SERVER_NOT_RUNNING"
+              )
+                reject(error);
+              else resolve();
+            });
+          } catch (error) {
+            if (
+              (error as NodeJS.ErrnoException)?.code ===
+              "ERR_SERVER_NOT_RUNNING"
+            )
+              resolve();
+            else reject(error);
+          }
+        })
+      : Promise.resolve();
+    const outcomes = await Promise.allSettled([draining, listenerClosed]);
+    for (const outcome of outcomes) {
+      if (outcome.status === "rejected" && !failed) {
+        failed = true;
+        firstFailure = outcome.reason;
+      }
     }
+    if (failed) throw firstFailure;
   }
 
   private attachSocket(socket: net.Socket) {
+    if (this.egressRevoked) {
+      socket.destroy();
+      return;
+    }
     if (this.socket) this.socket.destroy();
     this.socket = socket;
     this.waitingDrain = false;
@@ -608,14 +670,13 @@ export class QemuNetworkBackend extends EventEmitter {
   }
 
   private detachSocket() {
-    if (this.socket) {
-      this.socket.destroy();
-      this.socket = null;
-    }
+    const socket = this.socket;
+    this.socket = null;
+    socket?.destroy();
     this.http.qemuRxPausedForHttpStreaming = false;
     this.waitingDrain = false;
     this.cleanupSessions();
-    closeSharedDispatchers(this);
+    void this.drainDispatchers();
     this.stack?.reset();
   }
 

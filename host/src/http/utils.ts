@@ -488,15 +488,84 @@ export function applyRedirectRequest(
   };
 }
 
+/** Retain graceful retirements until closure, including failed/unknown closes. */
+function retireSharedDispatcher(
+  backend: QemuNetworkBackend,
+  dispatcher: Agent,
+) {
+  const retired = backend.http.retiredDispatchers;
+  if (
+    retired.has(dispatcher) ||
+    backend.http.destroyingDispatchers.has(dispatcher)
+  )
+    return;
+  const pending = Promise.withResolvers<void>();
+  retired.set(dispatcher, pending.promise);
+  void pending.promise.then(
+    () => {
+      if (retired.get(dispatcher) === pending.promise)
+        retired.delete(dispatcher);
+    },
+    () => {},
+  );
+  try {
+    Promise.resolve(dispatcher.close()).then(pending.resolve, pending.reject);
+  } catch (error) {
+    pending.reject(error);
+  }
+}
+
 export function closeSharedDispatchers(backend: QemuNetworkBackend) {
-  for (const entry of backend.http.sharedDispatchers.values()) {
+  const entries = [...backend.http.sharedDispatchers.values()];
+  backend.http.sharedDispatchers.clear();
+  for (const entry of entries)
+    retireSharedDispatcher(backend, entry.dispatcher);
+}
+
+/** Abort every owned pool and join physical closure; retain failed ownership. */
+export async function destroySharedDispatchers(
+  backend: QemuNetworkBackend,
+  reason: Error,
+): Promise<void> {
+  const http = backend.http;
+  const dispatchers = new Set([
+    ...[...http.sharedDispatchers.values()].map((entry) => entry.dispatcher),
+    ...http.retiredDispatchers.keys(),
+  ]);
+  http.sharedDispatchers.clear();
+  http.retiredDispatchers.clear();
+  const starts: Array<{
+    dispatcher: Agent;
+    pending: ReturnType<typeof Promise.withResolvers<void>>;
+  }> = [];
+  // Reserve every destroy before invoking any external method/reentrant close.
+  for (const dispatcher of dispatchers) {
+    if (http.destroyingDispatchers.has(dispatcher)) continue;
+    const pending = Promise.withResolvers<void>();
+    http.destroyingDispatchers.set(dispatcher, pending.promise);
+    void pending.promise.then(
+      () => {
+        if (http.destroyingDispatchers.get(dispatcher) === pending.promise)
+          http.destroyingDispatchers.delete(dispatcher);
+      },
+      () => {},
+    );
+    starts.push({ dispatcher, pending });
+  }
+  const owned = [...http.destroyingDispatchers.values()];
+  for (const { dispatcher, pending } of starts) {
     try {
-      entry.dispatcher.close();
-    } catch {
-      // ignore
+      Promise.resolve(dispatcher.destroy(reason)).then(
+        pending.resolve,
+        pending.reject,
+      );
+    } catch (error) {
+      pending.reject(error);
     }
   }
-  backend.http.sharedDispatchers.clear();
+  const outcomes = await Promise.allSettled(owned);
+  const failed = outcomes.find((outcome) => outcome.status === "rejected");
+  if (failed?.status === "rejected") throw failed.reason;
 }
 
 export function evictSharedDispatcher(
@@ -506,11 +575,7 @@ export function evictSharedDispatcher(
   const entry = backend.http.sharedDispatchers.get(originKey);
   if (!entry) return;
   backend.http.sharedDispatchers.delete(originKey);
-  try {
-    entry.dispatcher.close();
-  } catch {
-    // ignore
-  }
+  retireSharedDispatcher(backend, entry.dispatcher);
 }
 
 function pruneSharedDispatchers(backend: QemuNetworkBackend, now = Date.now()) {
@@ -579,9 +644,11 @@ export function getCheckedDispatcher(
     protocol: "http" | "https";
   },
 ): Agent {
+  backend.assertEgressActive();
   const { isIpAllowed } = getIpPolicy(backend);
 
   pruneSharedDispatchers(backend);
+  backend.assertEgressActive();
 
   const key = `${info.protocol}://${info.hostname}:${info.port}`;
   const cached = backend.http.sharedDispatchers.get(key);
@@ -602,6 +669,15 @@ export function getCheckedDispatcher(
     isIpAllowed,
   );
 
+  if (
+    backend.http.retiredDispatchers.size +
+      backend.http.destroyingDispatchers.size >=
+    DEFAULT_SHARED_UPSTREAM_MAX_ORIGINS
+  ) {
+    throw new HttpRequestBlockedError(
+      "too many upstream connections awaiting closure",
+    );
+  }
   const dispatcher = new Agent({
     connect: { lookup: lookupFn },
     connections: DEFAULT_SHARED_UPSTREAM_CONNECTIONS_PER_ORIGIN,
