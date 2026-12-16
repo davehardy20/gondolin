@@ -24,6 +24,11 @@ import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 
 import { requireArg } from "./lib/cli.mjs";
+import {
+  inspectPiSdkBundleInputs,
+  readInstalledPiSdkFamily,
+  // biome-ignore lint/correctness/useImportExtensions: Biome resolves .d.mts and suggests .mjs.mts; Node requires the runtime .mjs
+} from "./pi-bundle-sdk-family.mjs";
 
 const BUNDLE_PACKAGE_DIR = "images/pi-node-base.bundle";
 const DEFAULT_OUT_DIR = "images/pi-bundle";
@@ -502,18 +507,14 @@ function readNpmSnapshot(dir, label) {
   return snapshot;
 }
 
-function installRuntimeBundle(snapshot, target, outDir, guestHome) {
+function installRuntimeBundle(snapshot, target, outDir, guestHome, identity) {
   const stage = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-pi-bundle-"));
   try {
     const stagedManifest = path.join(stage, "package.json");
     const stagedLockfile = path.join(stage, "package-lock.json");
     fs.writeFileSync(stagedManifest, snapshot.packageJson);
     fs.writeFileSync(stagedLockfile, snapshot.lockfile);
-    const manifest = JSON.parse(fs.readFileSync(stagedManifest, "utf8"));
-    const packageName = Object.keys(manifest.dependencies ?? {})[0];
-    if (!packageName) {
-      throw new Error("bundle manifest declares no dependency");
-    }
+    const manifestSha256 = sha256File(stagedManifest);
     const lockfileSha256 = sha256File(stagedLockfile);
     runNpmCi(stage, target);
     const installed = path.join(stage, "node_modules");
@@ -521,6 +522,7 @@ function installRuntimeBundle(snapshot, target, outDir, guestHome) {
       throw new Error(`npm ci produced no node_modules in ${stage}`);
     }
     assertPlatformTrees(installed, stagedLockfile, target);
+    const sdkFamily = readInstalledPiSdkFamily(installed, identity.version);
     fs.cpSync(installed, path.join(outDir, "node_modules"), {
       recursive: true,
       verbatimSymlinks: true,
@@ -528,9 +530,11 @@ function installRuntimeBundle(snapshot, target, outDir, guestHome) {
     writeGuestSkeletons(outDir, guestHome);
     const binLinks = writeBinLinks(outDir, path.join(outDir, "node_modules"));
     return {
-      package: packageName,
-      version: manifest.dependencies[packageName],
+      package: identity.package,
+      version: identity.version,
+      manifestSha256,
       lockfileSha256,
+      sdkFamily,
       binLinks,
     };
   } finally {
@@ -631,6 +635,7 @@ export function preparePiBundle(options) {
     path.join(repoRoot, BUNDLE_PACKAGE_DIR),
     "Pi runtime bundle",
   );
+  const runtimeIdentity = inspectPiSdkBundleInputs(runtime);
   const repoSnapshots = repos.map((repo) => ({
     ...repo,
     snapshot: readNpmSnapshot(repo.dir, `repo ${repo.key}`),
@@ -641,10 +646,11 @@ export function preparePiBundle(options) {
       target,
       candidate,
       guestHome,
+      runtimeIdentity,
     );
     const bakedRepos = bakeRepoDeps(candidate, repoSnapshots, target);
     const provenance = {
-      schemaVersion: 1,
+      schemaVersion: 2,
       target,
       preparedAt: new Date().toISOString(),
       guestHome,

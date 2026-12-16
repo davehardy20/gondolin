@@ -31,6 +31,13 @@ const NPM_ARGS = [
   "--no-fund",
 ];
 
+const PI_SDK_NAMES = [
+  "@earendil-works/pi-coding-agent",
+  "@earendil-works/pi-ai",
+  "@earendil-works/pi-agent-core",
+  "@earendil-works/pi-tui",
+] as const;
+
 function bundleFixture(t: TestContext) {
   const envelope = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bundle-repo-"));
   t.after(() => fs.rmSync(envelope, { recursive: true, force: true }));
@@ -47,11 +54,29 @@ function bundleFixture(t: TestContext) {
   ]) {
     fs.writeFileSync(
       path.join(dir, "package.json"),
-      JSON.stringify({ name, dependencies: { [name]: "1.2.3" } }),
+      JSON.stringify({
+        name,
+        dependencies: { [dir === runtime ? PI_SDK_NAMES[0] : name]: "1.2.3" },
+      }),
     );
     fs.writeFileSync(
       path.join(dir, "package-lock.json"),
-      JSON.stringify({ name, lockfileVersion: 3, packages: {} }),
+      JSON.stringify({
+        name,
+        lockfileVersion: 3,
+        packages:
+          dir === runtime
+            ? {
+                "": { dependencies: { [PI_SDK_NAMES[0]]: "1.2.3" } },
+                ...Object.fromEntries(
+                  PI_SDK_NAMES.map((packageName) => [
+                    `node_modules/${packageName}`,
+                    { version: "1.2.3" },
+                  ]),
+                ),
+              }
+            : {},
+      }),
     );
   }
   return { root, config, runtime, repo };
@@ -108,6 +133,17 @@ function mockNpm(
       const bins = path.join(cwd, "node_modules", ".bin");
       fs.mkdirSync(bins, { recursive: true });
       fs.writeFileSync(path.join(bins, "pi"), "fixture");
+      const metadata = JSON.parse(calls[calls.length - 1].manifest);
+      const targetVersion = metadata.dependencies?.[PI_SDK_NAMES[0]];
+      if (targetVersion)
+        for (const name of PI_SDK_NAMES) {
+          const dir = path.join(cwd, "node_modules", name);
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(
+            path.join(dir, "package.json"),
+            JSON.stringify({ name, version: targetVersion }),
+          );
+        }
       return {
         status: 0,
         stdout: "",
@@ -159,6 +195,11 @@ fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({
 }) + "\\n");
 fs.mkdirSync("node_modules/.bin", { recursive: true });
 fs.writeFileSync("node_modules/.bin/pi", "fixture");
+for (const name of ${JSON.stringify(PI_SDK_NAMES)}) {
+  const dir = "node_modules/" + name;
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(dir + "/package.json", JSON.stringify({ name, version: "1.2.3" }));
+}
 `,
       { mode: 0o755 },
     );
@@ -228,8 +269,17 @@ for (const noDeps of [false, true]) {
       calls[0].lockfile,
       fs.readFileSync(path.join(fixture.runtime, "package-lock.json"), "utf8"),
     );
-    assert.equal(provenance.piBundle.package, "runtime-fixture");
+    assert.equal(provenance.piBundle.package, PI_SDK_NAMES[0]);
     assert.equal(provenance.piBundle.version, "1.2.3");
+    assert.equal(provenance.schemaVersion, 2);
+    assert.deepEqual(
+      provenance.piBundle.sdkFamily,
+      Object.fromEntries(PI_SDK_NAMES.map((name) => [name, "1.2.3"])),
+    );
+    assert.equal(
+      provenance.piBundle.manifestSha256,
+      crypto.createHash("sha256").update(calls[0].manifest).digest("hex"),
+    );
     assert.equal(
       provenance.piBundle.lockfileSha256,
       crypto.createHash("sha256").update(calls[0].lockfile).digest("hex"),
@@ -659,19 +709,15 @@ for (const [stageIndex, refresh] of [
       const previous = refresh ? treeSnapshot(output) : undefined;
       if (failure === "platform") {
         const source = stageIndex === 0 ? fixture.runtime : fixture.repo;
-        fs.writeFileSync(
-          path.join(source, "package-lock.json"),
-          JSON.stringify({
-            packages: {
-              "node_modules/missing-linux-arm64-musl": {
-                optional: true,
-                os: ["linux"],
-                cpu: ["arm64"],
-                libc: ["musl"],
-              },
-            },
-          }),
-        );
+        const sourceLock = path.join(source, "package-lock.json");
+        const lock = JSON.parse(fs.readFileSync(sourceLock, "utf8"));
+        lock.packages["node_modules/missing-linux-arm64-musl"] = {
+          optional: true,
+          os: ["linux"],
+          cpu: ["arm64"],
+          libc: ["musl"],
+        };
+        fs.writeFileSync(sourceLock, JSON.stringify(lock));
       }
       if (failure === "copy") {
         const copy = fs.cpSync;
@@ -1000,6 +1046,10 @@ test("prepare-pi-bundle: CLI runs from URL-encoded checkout paths", (t) => {
   const script = path.join(scripts, "prepare-pi-bundle.mjs");
   fs.copyFileSync(SCRIPT, script);
   fs.copyFileSync(
+    new URL("../../scripts/pi-bundle-sdk-family.mjs", import.meta.url),
+    path.join(scripts, "pi-bundle-sdk-family.mjs"),
+  );
+  fs.copyFileSync(
     new URL("../../scripts/lib/cli.mjs", import.meta.url),
     path.join(scripts, "lib", "cli.mjs"),
   );
@@ -1093,7 +1143,7 @@ test("prepare-pi-bundle: provenance uses the installed snapshot when source mani
     config: "images/pi-node-base.json",
     deps: [`fixture=${fixture.repo}`],
   });
-  assert.equal(provenance.piBundle.package, "runtime-fixture");
+  assert.equal(provenance.piBundle.package, PI_SDK_NAMES[0]);
   assert.equal(provenance.piBundle.version, "1.2.3");
   assert.equal(
     provenance.piBundle.lockfileSha256,
@@ -1330,3 +1380,43 @@ test("prepare-pi-bundle: --deps specs need a key and a repo dir", () => {
   assert.throws(() => parseDepSpecs(["pi-config"]), /<key>=<repo-dir>/);
   assert.throws(() => parseDepSpecs(["../escape=/srv/x"]), /invalid repo key/);
 });
+
+for (const mutation of ["lock", "installed"] as const) {
+  test(
+    "prepare-pi-bundle: SDK family " +
+      mutation +
+      " mismatch preserves the previous bundle",
+    (t) => {
+      const fixture = bundleFixture(t);
+      let drift = false;
+      const calls = mockNpm(t, (cwd) => {
+        if (drift && mutation === "installed")
+          fs.writeFileSync(
+            path.join(cwd, "node_modules", PI_SDK_NAMES[1], "package.json"),
+            JSON.stringify({ name: PI_SDK_NAMES[1], version: "9.9.9" }),
+          );
+        return undefined;
+      });
+      const options = {
+        repoRoot: fixture.root,
+        config: "images/pi-node-base.json",
+        noDeps: true,
+      };
+      const { outDir } = preparePiBundle(options);
+      const before = treeSnapshot(outDir);
+      drift = true;
+      if (mutation === "lock") {
+        const file = path.join(fixture.runtime, "package-lock.json");
+        const lock = JSON.parse(fs.readFileSync(file, "utf8"));
+        lock.packages[`node_modules/${PI_SDK_NAMES[1]}`].version = "9.9.9";
+        fs.writeFileSync(file, JSON.stringify(lock));
+      }
+      assert.throws(
+        () => preparePiBundle(options),
+        /SDK family identity mismatch/,
+      );
+      assert.deepEqual(treeSnapshot(outDir), before);
+      assert.equal(calls.length, mutation === "lock" ? 1 : 2);
+    },
+  );
+}

@@ -414,6 +414,24 @@ node scripts/prepare-pi-bundle.mjs --config images/pi-node-base.json --no-deps
 node host/bin/gondolin.ts build --config images/pi-node-base.json --tag pi-node-base:local
 ```
 
+The runtime bundle now pins Pi **1.10.0**. Preparation checks the captured
+manifest and lockfile, then the installed coding-agent, AI, agent-core and TUI
+package metadata before publishing the bundle. All four must have the same exact
+version; a missing or mismatched family leaves the previous bundle intact.
+Fresh provenance uses **schemaVersion 2**, including the Pi-bundle manifest and
+lockfile SHA-256 digests and `piBundle.sdkFamily` actual installed versions.
+Consumers must explicitly support v2; historical v1 provenance is not converted
+or relabelled. No SDK code is imported for these checks.
+
+The `--no-deps` recipe and current Image Release workflow build a runtime-only
+image. They cannot qualify a Pi worker image that requires a baked `pi-config`
+dependency tree. For that separate, reviewed workflow, use the exact clean merged
+Pi source with `--deps pi-config=/absolute/reviewed/pi-source`, then build and
+record the resulting rootfs digest and build ID. The consumer must verify actual
+guest family versions against provenance and its reviewed target, the repository
+lock hash and Node engine compatibility, then perform worker acceptance. A build
+or matching version label alone is not worker acceptance.
+
 To bake a repository's dependencies, omit `--no-deps` and add
 `--deps example=/absolute/path/to/repo` to the preparation command. Repeat
 `--deps` for additional repositories, using keys that are unique ignoring
