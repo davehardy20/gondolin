@@ -394,8 +394,13 @@ assets without embedding absolute host paths.
 ## Worked Example: A Prepared Bundle Image
 
 `images/pi-node-base.json` builds an Alpine guest with the pinned Pi runtime
-and optional pre-installed repository dependency trees. Its generated copy
-sources live under the gitignored `images/pi-bundle/` directory:
+and optional pre-installed repository dependency trees. The rootfs includes
+`ripgrep` and `fd` for Pi's native `grep` and `find` tools, so those tools do not
+need to download binaries when a task starts. Bundle provenance declares both
+commands; accepting a built image still requires checking the actual guest
+executables and versions. Existing images must be rebuilt to gain `fd`.
+
+Its generated copy sources live under the gitignored `images/pi-bundle/` directory:
 
 ```text
 images/pi-bundle/

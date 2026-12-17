@@ -286,6 +286,10 @@ for (const noDeps of [false, true]) {
     );
     assert.deepEqual(provenance.bakedRepos, []);
     assert.deepEqual(fs.readdirSync(path.join(outDir, "deps")), []);
+    assert.deepEqual(provenance.expectedToolchain, {
+      present: ["pi", "node", "npm", "rg", "fd", "git"],
+      absent: ["ml", "sd", "gh", "obsidian"],
+    });
     const config = JSON.parse(fs.readFileSync(fixture.config, "utf8"));
     for (const copy of config.postBuild.copy) {
       assert.ok(

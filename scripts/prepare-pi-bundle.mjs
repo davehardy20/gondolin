@@ -37,7 +37,7 @@ const PREPARE_LOCK = ".gondolin-pi-bundle.lock";
 const DEFAULT_TARGET = { os: "linux", cpu: "arm64", libc: "musl" };
 const GUEST_NPM_PREFIX = "/usr/local/lib/node_modules";
 const EXPECTED_TOOLCHAIN = Object.freeze({
-  present: ["pi", "node", "npm", "rg", "git"],
+  present: ["pi", "node", "npm", "rg", "fd", "git"],
   absent: ["ml", "sd", "gh", "obsidian"],
 });
 
