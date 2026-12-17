@@ -29,6 +29,7 @@
       "npm",
       "git",
       "ripgrep",
+      "fd",
       "openssh",
       "tar",
       "unzip"

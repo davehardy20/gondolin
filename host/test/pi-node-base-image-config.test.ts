@@ -116,6 +116,18 @@ test("pi-node-base: pins the alpine release, kernel package, and krunfw version"
   assert.match(String(alpine.krunfwVersion), /^v\d+\.\d+\.\d+$/);
 });
 
+test("pi-node-base: bakes native search tools instead of relying on runtime downloads", () => {
+  const config = loadConfig(fs.readFileSync(configPath, "utf8"));
+  const alpine = config.alpine as { rootfsPackages: string[] };
+  for (const pkg of ["fd", "ripgrep"]) {
+    assert.equal(
+      alpine.rootfsPackages.filter((name) => name === pkg).length,
+      1,
+      `${pkg} must be installed exactly once for native Pi file search`,
+    );
+  }
+});
+
 test("pi-node-base: bakes HOME and a PATH that includes /usr/local/bin", () => {
   const config = loadConfig(fs.readFileSync(configPath, "utf8"));
   const env = config.env as Record<string, string>;
