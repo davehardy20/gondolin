@@ -373,9 +373,12 @@ export class SandboxController extends EventEmitter {
       this.cleanupQmpSocket();
       this.paused = false;
       this.pauseInProgress = false;
-      this.child = null;
       this.setState("stopped");
       this.emit("exit", { code, signal });
+    });
+    child.once("close", () => {
+      if (this.child !== child) return;
+      this.child = null;
       if (this.manualStop) {
         this.manualStop = false;
         return;
@@ -404,7 +407,7 @@ export class SandboxController extends EventEmitter {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
     }
-    // Retain the handle until the exit observer clears it. A timed-out close
+    // Retain the handle until the close observer clears it. A timed-out close
     // stays failed, including after a late exit, and cannot restart the runner.
     const child = this.child;
     if (child) await terminateChild(child);

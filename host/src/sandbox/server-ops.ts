@@ -620,6 +620,10 @@ export class SandboxServerOps {
       this.failInflight("server_shutdown", "server is shutting down");
       this.closeAllClients();
     });
+    // Revoke egress now, but do not let a slow network drain defer VM shutdown.
+    const networkClosed = attempt(() => this.network?.close());
+    // On failure, the runner may still use its filesystem: retain its resources.
+    await this.controller.close();
     // Stop every bridge even if a sibling disconnect fails.
     await Promise.all(
       [
@@ -630,9 +634,8 @@ export class SandboxServerOps {
         () => this.rpcChannel?.close(),
       ].map((operation) => attempt(operation)),
     );
-    // A failed egress drain is uncertainty, never permission to skip QEMU or
-    // filesystem teardown. Preserve successful ordering and the first error.
-    await attempt(() => this.network?.close());
+    // A failed egress drain must not skip teardown after confirmed VM closure.
+    await networkClosed;
     for (const stream of this.tcpStreams.values())
       await attempt(() => stream.destroy());
     this.tcpStreams.clear();
@@ -641,7 +644,6 @@ export class SandboxServerOps {
       await attempt(() => stream.destroy());
     this.ingressTcpStreams.clear();
     this.ingressTcpOpenWaiters.clear();
-    await attempt(() => this.controller.close());
     await attempt(() => this.fsService?.close());
     this.started = false;
     if (failed) throw firstFailure;
