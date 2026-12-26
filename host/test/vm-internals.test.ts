@@ -1051,6 +1051,7 @@ for (const confirmed of [false, true]) {
       if (confirmed) {
         child.exitCode = 0;
         child.emit("exit", 0, null);
+        child.emit("close", 0, null);
       } else {
         mock.timers.tick(10_000);
       }
@@ -1060,11 +1061,13 @@ for (const confirmed of [false, true]) {
         await assert.rejects(vm.close(), /termination not confirmed/);
         child.exitCode = 0;
         child.emit("exit", 0, null);
+        child.emit("close", 0, null);
         await assert.rejects(vm.close(), /termination not confirmed/);
         assert.equal(fs.existsSync(disk.path), true);
       }
     } finally {
       child.emit("exit", 0, null);
+      child.emit("close", 0, null);
       mock.restoreAll();
       mock.timers.reset();
       cleanup();

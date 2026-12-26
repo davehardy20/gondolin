@@ -6,11 +6,13 @@ import type { SandboxLogStream } from "./controller.ts";
 /** VMM child processes that must be killed when the host process exits */
 const activeChildren = new Set<ChildProcess>();
 const failedSpawns = new WeakSet<ChildProcess>();
+const closedChildren = new WeakSet<ChildProcess>();
 let exitHookRegistered = false;
 
 /** SIGKILL all tracked child processes (best-effort) */
 export function killActiveChildren() {
   for (const child of activeChildren) {
+    if (child.exitCode !== null || child.signalCode !== null) continue;
     try {
       child.kill("SIGKILL");
     } catch {
@@ -38,7 +40,8 @@ export function trackChild(child: ChildProcess) {
   activeChildren.add(child);
   const cleanup = () => {
     activeChildren.delete(child);
-    child.off("exit", cleanup);
+    closedChildren.add(child);
+    child.off("close", cleanup);
     child.off("error", onError);
   };
   const onError = () => {
@@ -47,7 +50,7 @@ export function trackChild(child: ChildProcess) {
     failedSpawns.add(child);
     cleanup();
   };
-  child.once("exit", cleanup);
+  child.once("close", cleanup);
   child.on("error", onError);
 }
 
@@ -71,7 +74,7 @@ function bestEffort(fn: () => void) {
 
 /**
  * Bounded shutdown of the owned VMM process: SIGTERM, then SIGKILL.
- * Only an observed exit or a failed spawn without a PID confirms termination.
+ * Wait for process exit and stdio closure, or a failed spawn without a PID.
  * At the deadline, detach this child's pipes so Node can exit, but reject:
  * detachment and successful signal delivery are not termination evidence.
  * This confirms the runner, not arbitrary descendants or delegated host work.
@@ -79,7 +82,7 @@ function bestEffort(fn: () => void) {
 export async function terminateChild(
   child: ChildProcess,
   options: {
-    /** hard cap on waiting for exit in `ms` */
+    /** hard cap on waiting for process and stdio closure in `ms` */
     closeTimeoutMs?: number;
     /** delay between SIGTERM and SIGKILL in `ms` */
     sigkillAfterMs?: number;
@@ -92,43 +95,40 @@ export async function terminateChild(
       throw new Error("Invalid VMM termination limit");
     }
   }
-  if (
-    typeof child.exitCode === "number" ||
-    typeof child.signalCode === "string" ||
-    failedSpawns.has(child)
-  ) {
+  if (closedChildren.has(child) || failedSpawns.has(child)) {
     return;
   }
 
-  let exited = false;
-  let exitHandler: (() => void) | null = null;
+  const hasExited = () =>
+    typeof child.exitCode === "number" || typeof child.signalCode === "string";
+  let closeHandler: (() => void) | null = null;
   let errorHandler: ((err: Error) => void) | null = null;
 
-  const waitForExit = new Promise<"exit">((resolve) => {
-    exitHandler = () => {
-      exited = true;
-      resolve("exit");
+  const waitForClose = new Promise<"close">((resolve) => {
+    closeHandler = () => {
+      closedChildren.add(child);
+      resolve("close");
     };
     errorHandler = () => {
       if (child.pid !== undefined) return;
       failedSpawns.add(child);
-      exitHandler?.();
+      closeHandler?.();
     };
-    child.once("exit", exitHandler);
+    child.once("close", closeHandler);
     child.on("error", errorHandler);
   });
 
-  bestEffort(() => child.kill("SIGTERM"));
+  if (!hasExited()) bestEffort(() => child.kill("SIGTERM"));
 
   const sigkillTimer = setTimeout(() => {
-    if (!exited) bestEffort(() => child.kill("SIGKILL"));
+    if (!hasExited()) bestEffort(() => child.kill("SIGKILL"));
   }, sigkillAfterMs);
 
-  // Hard cap on waiting for the child to exit.
+  // Bound both process termination and captured pipe drainage.
   let closeTimeoutTimer: NodeJS.Timeout | null = null;
   try {
     const outcome = await Promise.race([
-      waitForExit,
+      waitForClose,
       new Promise<"timeout">((resolve) => {
         closeTimeoutTimer = setTimeout(
           () => resolve("timeout"),
@@ -136,18 +136,18 @@ export async function terminateChild(
         );
       }),
     ]);
-    if (outcome === "exit") return;
+    if (outcome === "close") return;
   } finally {
     if (closeTimeoutTimer) {
       clearTimeout(closeTimeoutTimer);
     }
     clearTimeout(sigkillTimer);
-    if (exitHandler) child.off("exit", exitHandler);
+    if (closeHandler) child.off("close", closeHandler);
     if (errorHandler) child.off("error", errorHandler);
   }
 
   // The child is still around: do not keep the event loop alive waiting for it.
-  bestEffort(() => child.kill("SIGKILL"));
+  if (!hasExited()) bestEffort(() => child.kill("SIGKILL"));
 
   // Last resort: detach the child so it cannot keep Node alive.
   bestEffort(() => (child.stdin as any)?.destroy?.());
@@ -155,6 +155,6 @@ export async function terminateChild(
   bestEffort(() => (child.stderr as any)?.destroy?.());
   bestEffort(() => child.unref());
 
-  // Keep exit-hook tracking until actual exit; never kill another VM here.
+  // Keep ownership tracking until actual close; never kill another VM here.
   throw new Error("VMM termination not confirmed before deadline");
 }

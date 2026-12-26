@@ -30,9 +30,15 @@ class FakeChild extends EventEmitter {
   unref() {
     this.detached = true;
   }
-  exit() {
+  exit(close = true) {
     this.exitCode = 0;
     this.emit("exit", 0, null);
+    if (close) this.close();
+  }
+  close() {
+    this.stdout.end();
+    this.stderr.end();
+    this.emit("close", this.exitCode, this.signalCode);
   }
 }
 const children: FakeChild[] = [];
@@ -123,6 +129,37 @@ test("confirmed exit removes termination listeners without waiting for the deadl
   assert.deepEqual(owned.signals, ["SIGTERM"]);
 });
 
+test("termination waits for stdio close after process exit", async () => {
+  const owned = child();
+  const closing = terminateChild(asProcess(owned));
+  let settled = false;
+  void closing.then(() => {
+    settled = true;
+  });
+  owned.exit(false);
+  await flush();
+  const settledBeforeClose = settled;
+  owned.close();
+  await closing;
+  assert.equal(settledBeforeClose, false);
+});
+
+test("an exited runner still waits for close without signalling its old PID", async () => {
+  const owned = child();
+  owned.exit(false);
+  const closing = terminateChild(asProcess(owned));
+  let settled = false;
+  void closing.then(() => {
+    settled = true;
+  });
+  await flush();
+  const settledBeforeClose = settled;
+  owned.close();
+  await closing;
+  assert.equal(settledBeforeClose, false);
+  assert.deepEqual(owned.signals, []);
+});
+
 for (const invalid of [0, -1, NaN, Infinity, 1.5, 300_001]) {
   test(`invalid termination deadline ${invalid} fails before signaling`, async () => {
     mock.timers.enable({ apis: ["setTimeout"] });
@@ -170,6 +207,24 @@ function controllerFixture(backend: "qemu" | "krun", autoRestart = false) {
   return { controller, owned, spawn, root };
 }
 for (const backend of ["qemu", "krun"] as const) {
+  test(`${backend}: close after exit still joins the runner's stdio`, async () => {
+    const { controller, owned } = controllerFixture(backend);
+    await controller.start();
+    owned.emit("spawn");
+    owned.exit(false);
+    const closing = controller.close();
+    let settled = false;
+    void closing.then(() => {
+      settled = true;
+    });
+    await flush();
+    const settledBeforeClose = settled;
+    owned.close();
+    await closing;
+    assert.equal(settledBeforeClose, false);
+    assert.deepEqual(owned.signals, []);
+  });
+
   test(`${backend}: concurrent close owns one shutdown until actual exit`, async () => {
     const { controller, owned } = controllerFixture(backend);
     await controller.start();

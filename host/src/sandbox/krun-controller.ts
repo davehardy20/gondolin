@@ -191,10 +191,13 @@ export class KrunController extends EventEmitter {
       });
 
       this.child.on("exit", (code, signal) => {
-        this.cleanupActiveConfig();
-        this.child = null;
         this.setState("stopped");
         this.emit("exit", { code, signal });
+      });
+      child.once("close", () => {
+        if (this.child !== child) return;
+        this.cleanupActiveConfig();
+        this.child = null;
         if (this.manualStop) {
           this.manualStop = false;
           return;

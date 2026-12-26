@@ -23,6 +23,8 @@ const cp: any = (child_process as any).default ?? (child_process as any);
 
 class FakeChildProcess extends EventEmitter {
   pid: number | undefined = 12345;
+  exitCode: number | null = null;
+  signalCode: NodeJS.Signals | null = null;
   stdout = new PassThrough();
   stderr = new PassThrough();
   killedSignals: Array<string | undefined> = [];
@@ -30,6 +32,13 @@ class FakeChildProcess extends EventEmitter {
   kill(signal?: string) {
     this.killedSignals.push(signal);
     return true;
+  }
+  exit(code = 0) {
+    this.exitCode = code;
+    this.emit("exit", code, null);
+    this.stdout.end();
+    this.stderr.end();
+    this.emit("close", code, null);
   }
 }
 
@@ -113,7 +122,7 @@ test("SandboxController: start emits state transitions and forwards logs", async
   assert.equal(controller.getState(), "running");
   assert.deepEqual(states, ["starting", "running"]);
 
-  child.emit("exit", 0, null);
+  child.exit();
   assert.equal(controller.getState(), "stopped");
   assert.deepEqual(states, ["starting", "running", "stopped"]);
 
@@ -132,7 +141,7 @@ test("SandboxController: getHostPid reflects the active child process", async ()
   await controller.start();
   assert.equal(controller.getHostPid(), 23456);
 
-  child.emit("exit", 0, null);
+  child.exit();
   assert.equal(controller.getHostPid(), null);
 });
 
@@ -238,7 +247,7 @@ test("SandboxController: idle resume syncs clock before admitting work", async (
     );
 
     const closing = controller.close();
-    child.emit("exit", 0, null);
+    child.exit();
     await closing;
   } finally {
     if (server.listening) {
@@ -278,7 +287,7 @@ test("SandboxController: close sends SIGTERM and does not SIGKILL if child exits
   const closing = controller.close();
   assert.deepEqual(child.killedSignals, ["SIGTERM"]);
 
-  child.emit("exit", 0, null);
+  child.exit();
   await closing;
 
   // Even if we advance time past the escalation threshold, the timeout should
@@ -304,7 +313,7 @@ test("SandboxController: close escalates to SIGKILL after 3s", async () => {
   mock.timers.tick(3000);
   assert.deepEqual(child.killedSignals, ["SIGTERM", "SIGKILL"]);
 
-  child.emit("exit", 0, null);
+  child.exit();
   await closing;
 });
 
@@ -324,7 +333,7 @@ test("SandboxController: crash triggers auto-restart after 1s (unless manual sto
   spawned[0]!.emit("spawn");
 
   // Simulate crash.
-  spawned[0]!.emit("exit", 1, null);
+  spawned[0]!.exit(1);
   assert.equal(controller.getState(), "stopped");
 
   // Restart should be scheduled.
@@ -335,7 +344,7 @@ test("SandboxController: crash triggers auto-restart after 1s (unless manual sto
   // If we manually stop, auto-restart must NOT happen.
   spawned[1]!.emit("spawn");
   const closing = controller.close();
-  spawned[1]!.emit("exit", 0, null);
+  spawned[1]!.exit();
   await closing;
 
   mock.timers.tick(2000);

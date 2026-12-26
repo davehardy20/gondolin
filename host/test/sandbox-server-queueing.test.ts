@@ -768,12 +768,64 @@ test("sandbox server: egress drain failure still attempts physical teardown", as
   await assert.rejects(server.close(), (error) => error === failure);
   assert.deepEqual(calls, [
     "network",
+    "controller",
     "tcp",
     "ingress-tcp",
-    "controller",
     "fs",
   ]);
   assert.equal(internal.started, false);
   assert.equal(internal.tcpStreams.size, 0);
   assert.equal(internal.ingressTcpStreams.size, 0);
+});
+
+test("sandbox server retains filesystem resources when runner termination fails", async () => {
+  const server = new SandboxServer(makeResolvedOptions({ netEnabled: false }));
+  const internal = server as any;
+  const failure = new Error("runner termination unconfirmed");
+  const calls: string[] = [];
+  internal.started = true;
+  internal.controller.close = async () => {
+    calls.push("controller");
+    throw failure;
+  };
+  internal.fsBridge.disconnect = () => {
+    calls.push("fs-bridge");
+  };
+  internal.fsService = {
+    close: async () => {
+      calls.push("fs");
+    },
+  };
+  await assert.rejects(server.close(), (error) => error === failure);
+  assert.deepEqual(calls, ["controller"]);
+  assert.equal(internal.started, true);
+});
+
+test("sandbox server starts runner termination without waiting for egress drain", async () => {
+  const server = new SandboxServer(makeResolvedOptions({ netEnabled: false }));
+  const internal = server as any;
+  const network = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  internal.started = true;
+  internal.network = {
+    close: () => {
+      calls.push("network");
+      return network.promise;
+    },
+  };
+  internal.controller.close = async () => {
+    calls.push("controller");
+  };
+  internal.fsService = {
+    close: async () => {
+      calls.push("fs");
+    },
+  };
+  const closing = server.close();
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  const terminationStartedBeforeNetworkDrain = calls.includes("controller");
+  network.resolve();
+  await closing;
+  assert.equal(terminationStartedBeforeNetworkDrain, true);
+  assert(calls.indexOf("controller") < calls.indexOf("fs"));
 });
