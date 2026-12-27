@@ -287,9 +287,23 @@ for (const noDeps of [false, true]) {
     assert.deepEqual(provenance.bakedRepos, []);
     assert.deepEqual(fs.readdirSync(path.join(outDir, "deps")), []);
     assert.deepEqual(provenance.expectedToolchain, {
-      present: ["pi", "node", "npm", "rg", "fd", "git"],
+      present: [
+        "pi",
+        "node",
+        "npm",
+        "rg",
+        "fd",
+        "git",
+        "python3",
+        "python",
+        "pytest",
+        "ruff",
+      ],
       absent: ["ml", "sd", "gh", "obsidian"],
     });
+    const python = path.join(outDir, "bin", "python");
+    assert.equal(fs.lstatSync(python).isSymbolicLink(), true);
+    assert.equal(fs.readlinkSync(python), "/usr/bin/python3");
     const config = JSON.parse(fs.readFileSync(fixture.config, "utf8"));
     for (const copy of config.postBuild.copy) {
       assert.ok(

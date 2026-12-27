@@ -128,6 +128,18 @@ test("pi-node-base: bakes native search tools instead of relying on runtime down
   }
 });
 
+test("pi-node-base: bakes Python scripting and validation tools", () => {
+  const config = loadConfig(fs.readFileSync(configPath, "utf8"));
+  const alpine = config.alpine as { rootfsPackages: string[] };
+  for (const pkg of ["python3", "py3-pytest", "ruff"]) {
+    assert.equal(
+      alpine.rootfsPackages.filter((name) => name === pkg).length,
+      1,
+      `${pkg} must be baked for Python work without runtime installation`,
+    );
+  }
+});
+
 test("pi-node-base: bakes HOME and a PATH that includes /usr/local/bin", () => {
   const config = loadConfig(fs.readFileSync(configPath, "utf8"));
   const env = config.env as Record<string, string>;

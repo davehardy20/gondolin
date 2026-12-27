@@ -37,7 +37,18 @@ const PREPARE_LOCK = ".gondolin-pi-bundle.lock";
 const DEFAULT_TARGET = { os: "linux", cpu: "arm64", libc: "musl" };
 const GUEST_NPM_PREFIX = "/usr/local/lib/node_modules";
 const EXPECTED_TOOLCHAIN = Object.freeze({
-  present: ["pi", "node", "npm", "rg", "fd", "git"],
+  present: [
+    "pi",
+    "node",
+    "npm",
+    "rg",
+    "fd",
+    "git",
+    "python3",
+    "python",
+    "pytest",
+    "ruff",
+  ],
   absent: ["ml", "sd", "gh", "obsidian"],
 });
 
@@ -402,6 +413,11 @@ function writeBinLinks(outDir, nodeModulesDir) {
     fs.rmSync(linkPath, { force: true, recursive: true });
     fs.symlinkSync(`${GUEST_NPM_PREFIX}/.bin/${name}`, linkPath);
   }
+  // Both Python command names use the interpreter installed by Alpine.
+  const pythonLink = path.join(linksDir, "python");
+  fs.rmSync(pythonLink, { force: true, recursive: true });
+  fs.symlinkSync("/usr/bin/python3", pythonLink);
+  if (!names.includes("python")) names.push("python");
   return names.sort();
 }
 

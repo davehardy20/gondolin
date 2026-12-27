@@ -437,6 +437,18 @@ guest family versions against provenance and its reviewed target, the repository
 lock hash and Node engine compatibility, then perform worker acceptance. A build
 or matching version label alone is not worker acceptance.
 
+The Pi worker recipe includes general-purpose Python 3 for scripts, bulk edits,
+searches and other project work through the worker's existing shell tool.
+`python3` and `python` use the same Alpine interpreter. The image also bakes
+`pytest` (`python3 -m pytest`) and Ruff (`ruff check`) for offline validation;
+workers do not need to install them. These commands run inside the existing
+sandbox workspace and network policy; they do not introduce a separate worker
+profile or change the available Pi tools. The build provenance declares
+`python3`, `python`, `pytest` and `ruff` present so image verification checks
+that the commands were actually included. Project-specific Python dependencies
+still need to be prepared separately; the base image is not a complete Python
+package environment for every project.
+
 To bake a repository's dependencies, omit `--no-deps` and add
 `--deps example=/absolute/path/to/repo` to the preparation command. Repeat
 `--deps` for additional repositories, using keys that are unique ignoring

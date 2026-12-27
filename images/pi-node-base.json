@@ -30,6 +30,9 @@
       "git",
       "ripgrep",
       "fd",
+      "python3",
+      "py3-pytest",
+      "ruff",
       "openssh",
       "tar",
       "unzip"
