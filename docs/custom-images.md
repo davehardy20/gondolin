@@ -409,6 +409,9 @@ images/pi-bundle/
   etc/gitconfig                 # system git config for guest-mounted worktrees
   pi-scratch/                   # skeleton HOME directory
   deps/<repoKey>/node_modules/   # per-repo Linux/musl dependency trees
+  worker-tools/bin/              # verified Ruff and optional baked Biome link
+  worker-tools/licenses/ruff/    # complete upstream license and notices
+  worker-tools/provenance.json   # artifact URL, digest, and staged binary digests
   provenance.json               # target, runtime version, and lockfile digests
 ```
 
@@ -416,6 +419,7 @@ From the repository root, prepare the runtime-only bundle and build the image:
 
 ```bash
 node scripts/prepare-pi-bundle.mjs --config images/pi-node-base.json --no-deps
+node scripts/prepare-pi-worker-tools.mjs --bundle images/pi-bundle
 node host/bin/gondolin.ts build --config images/pi-node-base.json --tag pi-node-base:local
 ```
 
@@ -440,11 +444,32 @@ or matching version label alone is not worker acceptance.
 The Pi worker recipe includes general-purpose Python 3 for scripts, bulk edits,
 searches and other project work through the worker's existing shell tool.
 `python3` and `python` use the same Alpine interpreter. The image also bakes
-`pytest` (`python3 -m pytest`) and Ruff (`ruff check`) for offline validation;
-workers do not need to install them. These commands run inside the existing
+`pytest` (`python3 -m pytest`), jq, make and patch for offline work. The separate
+worker-tool preparation pins official Ruff **0.17.7** Linux-musl wheels for
+arm64/x64, verifies their SHA-256 before extracting the ELF executable, and
+retains the complete MIT license and bundled notices at
+`/usr/local/share/licenses/ruff/LICENSE`. Alpine's older Ruff package is omitted.
+The exact official wheel URLs and digests live in `scripts/prepare-pi-worker-tools.mjs`;
+update them through a reviewed recipe change when host tooling changes.
+The build host needs `curl` and `unzip`; an optional `--ruff-wheel /path/to/wheel`
+uses a previously downloaded artifact with the same mandatory digest check.
+No guest pip or runtime download is required. Missing worker-tool preparation
+fails the image's required copy step.
+
+When a baked repository includes **Biome 2.6.11**, preparation checks its package
+and target-musl executable before exposing it as `/usr/local/bin/biome`. It uses
+the existing dependency tree and adds no npm dependency. A `--no-deps` bundle
+has no Biome link and declares Biome absent. Run worker-tool preparation after
+every runtime/dependency bundle refresh, including builds using `--deps`.
+The staged artifact/version/digest record is available in the guest at
+`/etc/pi-worker-tool-provenance.json`; image acceptance must still execute
+`ruff --version` and, when present, `biome --version` in the actual VM.
+
+These commands run inside the existing
 sandbox workspace and network policy; they do not introduce a separate worker
 profile or change the available Pi tools. The build provenance declares
-`python3`, `python`, `pytest` and `ruff` present so image verification checks
+`python3`, `python`, `pytest`, `jq`, `make` and `patch` present. Verified tool
+preparation then declares `ruff` and the actual Biome availability so image verification checks
 that the commands were actually included. Project-specific Python dependencies
 still need to be prepared separately; the base image is not a complete Python
 package environment for every project.

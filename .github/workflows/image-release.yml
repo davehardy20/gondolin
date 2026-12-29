@@ -196,6 +196,7 @@ jobs:
         run: |
           node scripts/prepare-pi-bundle.mjs --config "$BUILD_CONFIG" \
             --os linux --cpu "$TARGET_CPU" --libc musl --no-deps
+          node scripts/prepare-pi-worker-tools.mjs --bundle images/pi-bundle
 
       - name: Build guest image
         run: |

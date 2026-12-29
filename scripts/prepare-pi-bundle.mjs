@@ -47,7 +47,9 @@ const EXPECTED_TOOLCHAIN = Object.freeze({
     "python3",
     "python",
     "pytest",
-    "ruff",
+    "jq",
+    "make",
+    "patch",
   ],
   absent: ["ml", "sd", "gh", "obsidian"],
 });
@@ -713,7 +715,10 @@ function main(argv) {
     );
   }
   console.log(
-    "next: gondolin build --config <config> --tag pi-node-base:<tag>",
+    `next: node scripts/prepare-pi-worker-tools.mjs --bundle ${outDir}`,
+  );
+  console.log(
+    "then: gondolin build --config <config> --tag pi-node-base:<tag>",
   );
 }
 

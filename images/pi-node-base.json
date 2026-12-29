@@ -32,7 +32,9 @@
       "fd",
       "python3",
       "py3-pytest",
-      "ruff",
+      "jq",
+      "make",
+      "patch",
       "openssh",
       "tar",
       "unzip"
@@ -53,6 +55,18 @@
       {
         "src": "pi-bundle/bin",
         "dest": "/usr/local/bin/"
+      },
+      {
+        "src": "pi-bundle/worker-tools/bin",
+        "dest": "/usr/local/bin/"
+      },
+      {
+        "src": "pi-bundle/worker-tools/licenses/ruff",
+        "dest": "/usr/local/share/licenses/ruff/"
+      },
+      {
+        "src": "pi-bundle/worker-tools/provenance.json",
+        "dest": "/etc/pi-worker-tool-provenance.json"
       },
       {
         "src": "pi-bundle/etc",

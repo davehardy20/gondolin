@@ -297,7 +297,9 @@ for (const noDeps of [false, true]) {
         "python3",
         "python",
         "pytest",
-        "ruff",
+        "jq",
+        "make",
+        "patch",
       ],
       absent: ["ml", "sd", "gh", "obsidian"],
     });
@@ -306,6 +308,13 @@ for (const noDeps of [false, true]) {
     assert.equal(fs.readlinkSync(python), "/usr/bin/python3");
     const config = JSON.parse(fs.readFileSync(fixture.config, "utf8"));
     for (const copy of config.postBuild.copy) {
+      if (copy.src.startsWith("pi-bundle/worker-tools/")) {
+        assert.ok(
+          !fs.existsSync(path.resolve(path.dirname(fixture.config), copy.src)),
+          "worker tools require their separate verified preparation step",
+        );
+        continue;
+      }
       assert.ok(
         fs.existsSync(path.resolve(path.dirname(fixture.config), copy.src)),
         `missing copy source: ${copy.src}`,
