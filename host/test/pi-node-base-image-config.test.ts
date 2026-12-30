@@ -86,6 +86,7 @@ test("pi-node-base: image release prepares the runtime bundle before building", 
     "--os linux",
     "--libc musl",
     "--no-deps",
+    "node scripts/prepare-pi-worker-tools.mjs --bundle images/pi-bundle",
   ]) {
     assert.ok(
       step.includes(token),
@@ -126,6 +127,29 @@ test("pi-node-base: bakes native search tools instead of relying on runtime down
       `${pkg} must be installed exactly once for native Pi file search`,
     );
   }
+});
+
+test("pi-node-base: bakes Python scripting and validation tools", () => {
+  const config = loadConfig(fs.readFileSync(configPath, "utf8"));
+  const alpine = config.alpine as { rootfsPackages: string[] };
+  for (const pkg of ["python3", "py3-pytest", "jq", "make", "patch"]) {
+    assert.equal(
+      alpine.rootfsPackages.filter((name) => name === pkg).length,
+      1,
+      `${pkg} must be baked for Python work without runtime installation`,
+    );
+  }
+  assert.ok(
+    !alpine.rootfsPackages.includes("ruff"),
+    "Ruff must use the verified pinned artifact, not a second APK version",
+  );
+  const destinations = copyDestinations(config);
+  assert.ok(destinations.has("/usr/local/share/licenses/ruff/"));
+  assert.ok(
+    copyEntries(config, "/usr/local/bin/").some(
+      (entry) => entry.src === "pi-bundle/worker-tools/bin",
+    ),
+  );
 });
 
 test("pi-node-base: bakes HOME and a PATH that includes /usr/local/bin", () => {
